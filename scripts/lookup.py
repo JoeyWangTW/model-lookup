@@ -15,6 +15,7 @@ Examples:
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -38,22 +39,39 @@ PROVIDER_PREFIXES = {
 }
 
 
+def read_cache():
+    """Return the cached model list, or None if it is missing or unreadable."""
+    try:
+        with open(CACHE_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def fetch_models():
     """Fetch model list from OpenRouter, with 1-hour cache."""
-    if os.path.exists(CACHE_PATH):
-        age = time.time() - os.path.getmtime(CACHE_PATH)
-        if age < CACHE_TTL:
-            with open(CACHE_PATH) as f:
-                return json.load(f)
+    cached = read_cache()
+    if cached and time.time() - os.path.getmtime(CACHE_PATH) < CACHE_TTL:
+        return cached
 
     req = urllib.request.Request(API_URL, headers={"User-Agent": "model-lookup/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            models = json.loads(resp.read().decode())["data"]
+    except (OSError, ValueError, KeyError) as e:
+        if cached:
+            print(f"Warning: could not reach OpenRouter ({e}); using an older cached list.", file=sys.stderr)
+            return cached
+        print(f"Could not fetch the model list from OpenRouter: {e}", file=sys.stderr)
+        sys.exit(2)
 
-    with open(CACHE_PATH, "w") as f:
-        json.dump(data["data"], f)
+    try:
+        with open(CACHE_PATH, "w") as f:
+            json.dump(models, f)
+    except OSError:
+        pass  # the cache is only an optimisation
 
-    return data["data"]
+    return models
 
 
 def to_native_id(openrouter_id):
@@ -64,43 +82,35 @@ def to_native_id(openrouter_id):
     anthropic/claude-sonnet-4.6 → claude-sonnet-4-6
     """
     provider, _, model_part = openrouter_id.partition("/")
+    # Suffixes like :free, :batch and :thinking are OpenRouter-only variants
+    model_part = model_part.split(":")[0]
 
     if provider == "anthropic":
         # Anthropic native API uses dashes not dots in version numbers
         # claude-sonnet-4.6 → claude-sonnet-4-6
         # claude-3.5-sonnet → claude-3-5-sonnet
-        import re
         model_part = re.sub(r"(\d+)\.(\d+)", r"\1-\2", model_part)
-        # Strip :thinking suffix if present (that's an OpenRouter-only variant)
-        model_part = model_part.split(":")[0]
 
     return model_part
 
 
-def score_match(query_terms, model):
-    """Score how well a model matches the search query."""
-    model_id = model["id"].lower()
-    model_name = model.get("name", "").lower()
-    text = f"{model_id} {model_name}"
+def normalize(text):
+    """Lowercase and treat dots, spaces, slashes and colons as dashes, so that
+    claude-sonnet-4-6, claude-sonnet-4.6 and "Claude Sonnet 4.6" all compare equal."""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
-    score = 0
-    for term in query_terms:
-        term = term.lower()
-        if term in model_id:
-            score += 10
-        if term in model_name:
-            score += 5
 
-    # Boost newer models (higher created timestamp)
-    created = model.get("created", 0)
-    if created:
-        score += created / 1e12  # Small boost for recency
+def matches(query_terms, model):
+    """True when every query term starts a word in the model's ID or name."""
+    haystack = f"-{normalize(model['id'])}-{normalize(model.get('name') or '')}"
+    return all(f"-{term}" in haystack for term in query_terms)
 
-    # Penalize free-tier duplicates
-    if ":free" in model_id:
-        score -= 3
 
-    return score
+def sort_key(query_terms, model):
+    """Exact ID first, then newest; a base model beats its :free/:batch variants."""
+    query = "-".join(query_terms)
+    exact = query in (normalize(model["id"]), normalize(to_native_id(model["id"])))
+    return (not exact, -(model.get("created") or 0), ":" in model["id"])
 
 
 def format_model(model):
@@ -141,18 +151,32 @@ def format_model(model):
     return "\n".join(lines)
 
 
+def drop_variants(models):
+    """Keep the first entry per base ID, so :free/:batch copies don't repeat a model."""
+    first = {}
+    for m in models:
+        first.setdefault(m["id"].split(":")[0], m)
+    return list(first.values())
+
+
 def search(query_terms, models):
-    """Search models and return top matches."""
-    scored = [(score_match(query_terms, m), m) for m in models]
-    scored = [(s, m) for s, m in scored if s > 0]
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [m for _, m in scored[:8]]
+    """Return the top models matching all query terms, one per native ID."""
+    # Accept both `lookup.py gemini flash` and `lookup.py "gemini flash"`
+    terms = [t for t in (normalize(w) for q in query_terms for w in q.split()) if t]
+    if not terms:
+        return []
+
+    # IDs starting with "~" are OpenRouter's own moving aliases, not provider IDs
+    found = [m for m in models if not m["id"].startswith("~") and matches(terms, m)]
+    found.sort(key=lambda m: sort_key(terms, m))
+
+    return drop_variants(found)[:8]
 
 
 def list_provider(provider, models):
     """List all models from a specific provider."""
     prefix = PROVIDER_PREFIXES.get(provider, f"{provider}/")
-    return [m for m in models if m["id"].startswith(prefix)]
+    return drop_variants(m for m in models if m["id"].startswith(prefix))
 
 
 def main():

@@ -44,7 +44,7 @@ The script queries OpenRouter's live model catalog (free, no API key needed) and
 1. **Always verify before using a model ID.** Never trust a model ID from your training data — it may be deprecated. Run the lookup.
 2. **Use the Native ID** in code unless the project explicitly uses OpenRouter as a proxy.
 3. **Pick the top result** unless the code specifically references an older version for a reason.
-4. If a model ID in existing code doesn't appear in the results, it's likely deprecated. Look up the replacement and flag it.
+4. If the lookup prints "No models found" for a model ID in existing code, or the ID isn't in the results, it's likely deprecated. Look up the replacement and flag it.
 
 ## Provider ID Formats
 
